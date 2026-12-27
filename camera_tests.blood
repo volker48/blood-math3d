@@ -1,0 +1,95 @@
+namespace math3d
+
+test "home_fits_width_or_available_height" {
+    let r = Rig.new(CameraConfig { fov_deg: 90.0, home_width: 4.0, home_height: 2.0 })
+    r.resize(400.0, 800.0)
+    r.arrive()
+    assert((r.now.distance - 4.0).abs() < 0.0001)
+    r.resize(1600.0, 800.0)
+    r.set_insets(Insets { top: 100.0, bottom: 300.0 })
+    r.arrive()
+    assert((r.now.distance - 2.0).abs() < 0.0001)
+    assert((r.project(vec3(0.0, 1.0, 0.0)).y - 100.0).abs() < 0.001)
+    assert((r.project(vec3(0.0, -1.0, 0.0)).y - 500.0).abs() < 0.001)
+}
+
+test "off_axis_picking_after_orbit_and_insets" {
+    let r = Rig.new(CameraConfig {
+        home_target: vec3(3.0, -2.0, 7.0)
+        home_yaw: 0.8
+        home_pitch: -0.4
+        home_width: 10.0
+    })
+    r.resize(1200.0, 800.0)
+    r.set_insets(Insets { top: 40.0, bottom: 100.0 })
+    r.arrive()
+    let center = r.project(r.now.target)
+    assert((center.x - 600.0).abs() < 0.001 && (center.y - 370.0).abs() < 0.001)
+    let p = vec3(4.0, -1.0, 6.0)
+    let sp = r.project(p)
+    let ray = r.ray(sp.x, sp.y)
+    assert(ray.origin == r.eye)
+    let hit = vec3_add(ray.origin, vec3_scale(ray.dir, vec3_len(vec3_sub(p, ray.origin))))
+    assert(vec3_len(vec3_sub(hit, p)) < 0.0001)
+}
+
+test "bounded_focus_and_glide_settle_exactly" {
+    let r = Rig.new(CameraConfig {
+        min_target: vec3(-1.0, -2.0, -3.0)
+        max_target: vec3(1.0, 2.0, 3.0)
+        max_yaw: 0.6
+        min_pitch: -0.5
+        max_distance: 8.0
+    })
+    r.focus(ViewState { target: vec3(2.0, -4.0, 6.0), yaw: 1.0, pitch: -1.0, distance: 20.0 })
+    assert(!r.overview && r.is_fast_moving())
+    assert(r.goal.target == vec3(1.0, -2.0, 3.0))
+    assert(r.goal.distance == 8.0 && r.goal.pitch == -0.5 && r.goal.yaw == 0.6)
+    assert(!r.update(0.0))
+    assert(r.update(1.0 / 60.0))
+    assert(r.now.target.z > 0.0 && r.now.target.z < 3.0)
+    for i in 0..300 {
+        if !r.update(1.0 / 60.0) { break }
+    }
+    assert(!r.dirty && !r.is_fast_moving() && r.now == r.goal)
+    assert(!r.update(1.0 / 60.0))
+    r.resize(300.0, 600.0)
+    assert(r.goal.distance == 8.0)
+    r.home()
+    r.arrive()
+    assert(r.overview && r.now.target == vec3(0.0, 0.0, 0.0))
+    assert(r.now.distance < 8.0)
+}
+
+test "pan_and_cursor_zoom_preserve_screen_coordinates_after_orbit" {
+    let r = Rig.new(CameraConfig {})
+    r.resize(800.0, 600.0)
+    r.set_insets(Insets { top: 80.0, bottom: 20.0 })
+    r.orbit(0.8, 0.4)
+    r.arrive()
+    let anchor = r.now.target
+    r.pan(70.0, -50.0)
+    r.arrive()
+    let p = r.project(anchor)
+    assert((p.x - 470.0).abs() < 0.001 && (p.y - 280.0).abs() < 0.001)
+    let before = r.now.distance
+    r.zoom(0.5, p.x, p.y)
+    r.arrive()
+    assert(r.now.distance == before * 0.5)
+    let q = r.project(anchor)
+    assert((q.x - p.x).abs() < 0.001 && (q.y - p.y).abs() < 0.001)
+}
+
+test "configured_clip_planes_and_distance_limits" {
+    let r = Rig.new(CameraConfig { near: 1.0, far: 12.0, min_distance: 2.0, max_distance: 8.0 })
+    r.resize(100.0, 2000.0)
+    r.arrive()
+    assert(r.now.distance == 8.0)
+    r.zoom(0.01, 50.0, 1000.0)
+    r.arrive()
+    assert(r.now.distance == 2.0)
+    let a = mat4_mul_point4(r.view_proj_zo, vec3(0.0, 0.0, 1.0))
+    let b = mat4_mul_point4(r.view_proj_no, vec3(0.0, 0.0, -10.0))
+    assert(a.z.abs() < 0.00001)
+    assert((b.z / b.w - 1.0).abs() < 0.00001)
+}

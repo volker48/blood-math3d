@@ -1,0 +1,304 @@
+namespace math3d
+
+@repr(C) @derive(Copy, Eq)
+pub struct Insets {
+    pub top: f32
+    pub bottom: f32
+}
+
+@repr(C) @derive(Copy, Eq)
+pub struct ViewState {
+    pub target: Vec3
+    pub yaw: f32
+    pub pitch: f32
+    pub distance: f32
+}
+
+/// Bounds are inclusive. Home dimensions span a rectangle parallel to the image plane.
+pub struct CameraConfig {
+    pub fov_deg: f32 = 60.0
+    pub near: f32 = 0.1
+    pub far: f32 = 1000.0
+    pub min_distance: f32 = 0.2
+    pub max_distance: f32 = 500.0
+    pub min_target: Vec3 = Vec3 { x: -1000.0, y: -1000.0, z: -1000.0 }
+    pub max_target: Vec3 = Vec3 { x: 1000.0, y: 1000.0, z: 1000.0 }
+    pub min_yaw: f32 = -3.141592653589793
+    pub max_yaw: f32 = PI
+    pub min_pitch: f32 = -1.55
+    pub max_pitch: f32 = 1.55
+    pub home_target: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub home_yaw: f32 = 0.0
+    pub home_pitch: f32 = 0.0
+    pub home_width: f32 = 2.0
+    pub home_height: f32 = 2.0
+}
+
+priv fn bounded(c: CameraConfig, p: Vec3) -> Vec3 {
+    vec3(
+        clamp_f32(p.x, c.min_target.x, c.max_target.x)
+        clamp_f32(p.y, c.min_target.y, c.max_target.y)
+        clamp_f32(p.z, c.min_target.z, c.max_target.z)
+    )
+}
+
+priv fn half_fov_tan(c: CameraConfig) -> f32 {
+    (c.fov_deg * PI / 360.0).tan()
+}
+
+@repr(C) @derive(Copy, Eq)
+pub struct ScreenPoint {
+    pub x: f32
+    pub y: f32
+}
+
+pub struct Rig {
+    priv config: CameraConfig
+    pub now: ViewState
+    pub goal: ViewState
+    pub width: f32
+    pub height: f32
+    pub insets: Insets
+    pub shift: f32
+    pub overview: bool
+    pub dirty: bool
+    pub eye: Vec3
+    pub view: Mat4
+    pub proj_zo: Mat4
+    pub proj_no: Mat4
+    pub view_proj_zo: Mat4
+    pub view_proj_no: Mat4
+}
+
+priv fn step_glide(now: f32, goal: f32, k: f32, min_step: f32) -> f32 {
+    let diff = goal - now
+    let mv = diff * k
+    if mv.abs() >= min_step { return now + mv }
+    if diff.abs() <= min_step { return goal }
+    if diff >= 0.0 { now + min_step } else { now - min_step }
+}
+
+/// Starts at home in a square viewport. Resize and arrive before the first draw.
+pub fn Rig.new(move c: CameraConfig) -> Rig {
+    assert(c.fov_deg > 0.0 && c.fov_deg < 180.0)
+    assert(c.near > 0.0 && c.near < c.far)
+    assert(c.near <= c.min_distance && c.min_distance <= c.max_distance && c.max_distance <= c.far)
+    assert(c.min_pitch > -PI * 0.5 && c.max_pitch < PI * 0.5)
+    assert(c.min_pitch <= c.home_pitch && c.home_pitch <= c.max_pitch)
+    assert(c.min_yaw <= c.home_yaw && c.home_yaw <= c.max_yaw)
+    assert(c.home_width > 0.0 && c.home_height > 0.0)
+    assert(bounded(c, c.home_target) == c.home_target)
+    let goal = ViewState {
+        target: c.home_target
+        yaw: c.home_yaw
+        pitch: c.home_pitch
+        distance: c.min_distance
+    }
+    let r = Rig {
+        config: move c
+        now: goal
+        goal: goal
+        width: 1.0
+        height: 1.0
+        insets: Insets { top: 0.0, bottom: 0.0 }
+        shift: 0.0
+        overview: true
+        dirty: true
+        eye: goal.target
+        view: mat4_identity()
+        proj_zo: mat4_identity()
+        proj_no: mat4_identity()
+        view_proj_zo: mat4_identity()
+        view_proj_no: mat4_identity()
+    }
+    r.home()
+    r.arrive()
+    r
+}
+
+pub fn Rig.aspect(r: Rig) -> f32 { r.width / r.height }
+
+pub fn Rig.free_height(r: Rig) -> f32 {
+    std.num.max(1.0, r.height - r.insets.top - r.insets.bottom)
+}
+
+pub fn Rig.fit(r: Rig, box_w: f32, box_h: f32) -> f32 {
+    let t = half_fov_tan(r.config)
+    let by_h = (box_h * 0.5 / t) * (r.height / r.free_height())
+    let by_w = box_w * 0.5 / (t * r.aspect())
+    if by_h > by_w { by_h } else { by_w }
+}
+
+pub fn Rig.home_distance(r: Rig) -> f32 {
+    clamp_f32(r.fit(r.config.home_width, r.config.home_height), r.config.min_distance, r.config.max_distance)
+}
+
+pub fn Rig.home(mut r: Rig) {
+    r.overview = true
+    r.goal = ViewState {
+        target: r.config.home_target
+        yaw: r.config.home_yaw
+        pitch: r.config.home_pitch
+        distance: r.home_distance()
+    }
+    r.dirty = true
+}
+
+pub fn Rig.resize(mut r: Rig, width: f32, height: f32) {
+    r.width = if width > 1.0 { width } else { 1.0 }
+    r.height = if height > 1.0 { height } else { 1.0 }
+    r.dirty = true
+    if r.overview { r.home() }
+}
+
+pub fn Rig.set_insets(mut r: Rig, insets: Insets) {
+    if r.insets.top == insets.top && r.insets.bottom == insets.bottom { return }
+    r.insets = insets
+    r.dirty = true
+    if r.overview { r.home() }
+}
+
+/// Set an absolute destination, clamped to the configured bounds.
+pub fn Rig.focus(mut r: Rig, state: ViewState) {
+    r.overview = false
+    r.goal = ViewState {
+        target: bounded(r.config, state.target)
+        yaw: clamp_f32(state.yaw, r.config.min_yaw, r.config.max_yaw)
+        pitch: clamp_f32(state.pitch, r.config.min_pitch, r.config.max_pitch)
+        distance: clamp_f32(state.distance, r.config.min_distance, r.config.max_distance)
+    }
+    r.dirty = true
+}
+
+/// Angular deltas in radians. Positive pitch raises the eye.
+pub fn Rig.orbit(mut r: Rig, yaw: f32, pitch: f32) {
+    let state = r.goal
+    state.yaw += yaw
+    state.pitch += pitch
+    r.focus(state)
+}
+
+/// Convert a screen displacement to world units in the destination view plane.
+priv fn offset(r: Rig, dx: f32, dy: f32) -> Vec3 {
+    let a = r.goal.yaw
+    let b = r.goal.pitch
+    let right = vec3(a.cos(), 0.0, -a.sin())
+    let up = vec3(-a.sin() * b.sin(), b.cos(), -a.cos() * b.sin())
+    let per_px = 2.0 * r.goal.distance * half_fov_tan(r.config) / r.height
+    vec3_scale(vec3_add(vec3_scale(right, dx), vec3_scale(up, dy)), per_px)
+}
+
+/// Drag the image by a pixel delta, positive right and down.
+pub fn Rig.pan(mut r: Rig, dx: f32, dy: f32) {
+    let state = r.goal
+    state.target = vec3_add(state.target, offset(r, -dx, dy))
+    r.focus(state)
+}
+
+/// Scale distance around a pixel, preserving its target-plane point within bounds.
+pub fn Rig.zoom(mut r: Rig, factor: f32, px: f32, py: f32) {
+    let state = r.goal
+    state.distance = clamp_f32(state.distance * factor, r.config.min_distance, r.config.max_distance)
+    let middle = (r.height + r.insets.top - r.insets.bottom) * 0.5
+    let delta = offset(r, px - r.width * 0.5, middle - py)
+    state.target = vec3_add(state.target, vec3_scale(delta, 1.0 - state.distance / r.goal.distance))
+    r.focus(state)
+}
+
+priv fn Rig.rebuild_matrices(mut r: Rig) {
+    let target = r.now.target
+    let yaw = r.now.yaw
+    let pitch = r.now.pitch
+    let dist = r.now.distance
+    r.eye = vec3(
+        target.x + yaw.sin() * pitch.cos() * dist
+        target.y + pitch.sin() * dist
+        target.z + yaw.cos() * pitch.cos() * dist
+    )
+    r.view = mat4_look_at(r.eye, target, vec3(0.0, 1.0, 0.0))
+    r.proj_zo = mat4_perspective_zo(r.config.fov_deg, r.aspect(), r.config.near, r.config.far, r.shift, r.height)
+    r.proj_no = mat4_perspective_no(r.config.fov_deg, r.aspect(), r.config.near, r.config.far, r.shift, r.height)
+    r.view_proj_zo = mat4_mul(r.proj_zo, r.view)
+    r.view_proj_no = mat4_mul(r.proj_no, r.view)
+}
+
+/// Advance by seconds. Returns true when matrices were refreshed.
+pub fn Rig.update(mut r: Rig, dt: f32) -> bool {
+    if !r.dirty || dt <= 0.0 { return false }
+    let shift_goal = (r.insets.bottom - r.insets.top) * 0.5
+    let eps: f32 = 0.005
+    let k = 1.0 - (-dt * 5.5).exp()
+    let s = 5.5 * dt
+    r.now.target.x = step_glide(r.now.target.x, r.goal.target.x, k, 0.08 * s)
+    r.now.target.y = step_glide(r.now.target.y, r.goal.target.y, k, 0.08 * s)
+    r.now.target.z = step_glide(r.now.target.z, r.goal.target.z, k, 0.08 * s)
+    r.now.yaw = step_glide(r.now.yaw, r.goal.yaw, k, 0.01 * s)
+    r.now.pitch = step_glide(r.now.pitch, r.goal.pitch, k, 0.01 * s)
+    r.now.distance = step_glide(r.now.distance, r.goal.distance, k, 0.25 * s)
+    r.shift = step_glide(r.shift, shift_goal, k, 4.0 * s)
+
+    let done = (r.goal.target.x - r.now.target.x).abs() < eps
+        && (r.goal.target.y - r.now.target.y).abs() < eps
+        && (r.goal.target.z - r.now.target.z).abs() < eps
+        && (r.goal.yaw - r.now.yaw).abs() < eps * 0.5
+        && (r.goal.pitch - r.now.pitch).abs() < eps * 0.5
+        && (r.goal.distance - r.now.distance).abs() < eps * 2.0
+        && (shift_goal - r.shift).abs() < 0.5
+
+    if done { r.arrive() } else { r.rebuild_matrices() }
+    true
+}
+
+/// Apply pending framing and viewport changes immediately.
+pub fn Rig.arrive(mut r: Rig) {
+    r.now = r.goal
+    r.shift = (r.insets.bottom - r.insets.top) * 0.5
+    r.dirty = false
+    r.rebuild_matrices()
+}
+
+/// True when the camera is moving noticeably (not just the final sub-pixel settle tail).
+pub fn Rig.is_fast_moving(r: Rig) -> bool {
+    if !r.dirty { return false }
+    let shift_goal = (r.insets.bottom - r.insets.top) * 0.5
+    (r.goal.target.x - r.now.target.x).abs() > 0.08
+        || (r.goal.target.y - r.now.target.y).abs() > 0.08
+        || (r.goal.target.z - r.now.target.z).abs() > 0.08
+        || (r.goal.yaw - r.now.yaw).abs() > 0.01
+        || (r.goal.pitch - r.now.pitch).abs() > 0.01
+        || (r.goal.distance - r.now.distance).abs() > 0.25
+        || (shift_goal - r.shift).abs() > 4.0
+}
+
+/// Projects a world-space point to screen CSS pixels.
+pub fn Rig.project(r: Rig, p: Vec3) -> ScreenPoint {
+    let clip = mat4_mul_point4(r.view_proj_zo, p)
+    let inv_w = if clip.w.abs() > 0.000001 { 1.0 / clip.w } else { 1.0 }
+    let ndc_x = clip.x * inv_w
+    let ndc_y = clip.y * inv_w
+    ScreenPoint {
+        x: ((ndc_x + 1.0) * 0.5) * r.width
+        y: ((1.0 - ndc_y) * 0.5) * r.height
+    }
+}
+
+/// Computes the world-space picking ray through screen pixel `(px, py)`.
+pub fn Rig.ray(r: Rig, px: f32, py: f32) -> Ray3 {
+    let ndc_x = (px / r.width) * 2.0 - 1.0
+    let ndc_y = 1.0 - (py / r.height) * 2.0
+    // Camera-space direction at z = -1 using projection inverse for perspective with shift:
+    // clip_x = m[0]*vx + m[8]*(-1)  => vx = (ndc_x + m[8]) / m[0]
+    // clip_y = m[5]*vy + m[9]*(-1)  => vy = (ndc_y + m[9]) / m[5]
+    let vx = (ndc_x + r.proj_zo.m[8]) / r.proj_zo.m[0]
+    let vy = (ndc_y + r.proj_zo.m[9]) / r.proj_zo.m[5]
+    let vz: f32 = -1.0
+
+    // Rotate camera-space ray into world space via transpose of upper-left 3x3 of view matrix:
+    let wx = r.view.m[0] * vx + r.view.m[1] * vy + r.view.m[2] * vz
+    let wy = r.view.m[4] * vx + r.view.m[5] * vy + r.view.m[6] * vz
+    let wz = r.view.m[8] * vx + r.view.m[9] * vy + r.view.m[10] * vz
+    Ray3 {
+        origin: r.eye
+        dir: vec3_normalize(vec3(wx, wy, wz))
+    }
+}
