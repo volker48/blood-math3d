@@ -1,0 +1,104 @@
+namespace math3d
+
+test "math3d_sizes_and_identity" {
+    assert(std.mem.size_of<Vec3>() == 12)
+    assert(std.mem.size_of<Vec4>() == 16)
+    assert(std.mem.size_of<Mat4>() == 64)
+
+    let id = mat4_identity()
+    let p = vec3(1.5, -2.0, 3.25)
+    let out = mat4_mul_point4(id, p)
+    assert((out.x - p.x).abs() < 0.0001)
+    assert((out.y - p.y).abs() < 0.0001)
+    assert((out.z - p.z).abs() < 0.0001)
+    assert((out.w - 1.0).abs() < 0.0001)
+}
+
+test "ray_aabb_and_local_bounds" {
+    let hit = ray_hit_aabb(
+        vec3(0.0, 0.5, 5.0)
+        vec3(0.0, 0.0, -1.0)
+        vec3(-1.0, 0.0, -1.0)
+        vec3(1.0, 1.0, 1.0)
+    )
+    assert((hit - 4.0).abs() < 0.001)
+
+    let miss = ray_hit_aabb(
+        vec3(3.0, 0.5, 5.0)
+        vec3(0.0, 0.0, -1.0)
+        vec3(-1.0, 0.0, -1.0)
+        vec3(1.0, 1.0, 1.0)
+    )
+    assert(miss < 0.0)
+
+    let local_hit = ray_hit_local_aabb(
+        vec3(2.0, 1.5, 6.0)
+        vec3(0.0, 0.0, -1.0)
+        2.0, 1.0, 1.0, 0.0, 1.0
+        vec3(-0.5, 0.0, -0.5)
+        vec3(0.5, 1.0, 0.5)
+    )
+    assert((local_hit - 4.5).abs() < 0.001)
+}
+
+test "vector_arithmetic_and_degenerate_normalization" {
+    let a = vec3(3.0, 4.0, 0.0)
+    let b = vec3(-4.0, 3.0, 0.0)
+    assert(vec3_len(a) == 5.0)
+    assert(vec3_dot(a, b) == 0.0)
+    assert(vec3_cross(a, b) == vec3(0.0, 0.0, 25.0))
+    assert(vec3_sub(vec3_add(a, b), b) == a)
+    assert((vec3_len(vec3_normalize(a)) - 1.0).abs() < 0.00001)
+    let zero = vec3_scale(a, 0.0)
+    assert(vec3_normalize(zero) == zero)
+    assert(clamp_f32(-5.0, -1.0, 1.0) == -1.0)
+    assert(clamp_f32(0.5, -1.0, 1.0) == 0.5)
+    assert(clamp_f32(5.0, -1.0, 1.0) == 1.0)
+}
+
+test "model_then_view_rotates_and_scales_before_translation" {
+    let model = mat4_from_ty_s(1.0, 2.0, 3.0, PI * 0.5, 2.0)
+    let view_m = mat4_look_at(vec3(6.0, 2.0, 3.0), vec3(1.0, 2.0, 3.0), vec3(0.0, 1.0, 0.0))
+    let p = mat4_mul_point4(mat4_mul(view_m, model), vec3(1.0, 0.0, 0.0))
+    assert((p.x - 2.0).abs() < 0.00001)
+    assert(p.y == 0.0 && (p.z + 5.0).abs() < 0.00001 && p.w == 1.0)
+}
+
+priv fn check_depth(m: Mat4, near_depth: f32) {
+    let a = mat4_mul_point4(m, vec3(0.0, 0.0, -2.0))
+    let b = mat4_mul_point4(m, vec3(0.0, 0.0, -12.0))
+    assert((a.z / a.w - near_depth).abs() < 0.00001)
+    assert((b.z / b.w - 1.0).abs() < 0.00001)
+}
+
+test "perspective_depth_aspect_and_vertical_shift" {
+    let zo = mat4_perspective_zo(90.0, 2.0, 2.0, 12.0, 25.0, 100.0)
+    let no = mat4_perspective_no(90.0, 2.0, 2.0, 12.0, 25.0, 100.0)
+    check_depth(zo, 0.0)
+    check_depth(no, -1.0)
+    let p = mat4_mul_point4(zo, vec3(4.0, 1.0, -2.0))
+    assert((p.x / p.w - 1.0).abs() < 0.00001)
+    assert((p.y / p.w - 1.0).abs() < 0.00001)
+}
+
+test "orthographic_asymmetric_bounds_and_depth" {
+    let zo = mat4_ortho_zo(-3.0, 5.0, 2.0, 6.0, 2.0, 12.0)
+    let no = mat4_ortho_no(-3.0, 5.0, 2.0, 6.0, 2.0, 12.0)
+    check_depth(zo, 0.0)
+    check_depth(no, -1.0)
+    let p = mat4_mul_point4(no, vec3(-3.0, 6.0, -7.0))
+    assert(p.x == -1.0 && p.y == 1.0 && p.w == 1.0)
+}
+
+test "ray_inside_behind_parallel_and_distant" {
+    let lo = vec3(-1.0, -1.0, -1.0)
+    let hi = vec3(1.0, 1.0, 1.0)
+    let d = vec3(1.0, 0.0, 0.0)
+    assert(ray_hit_aabb(vec3(0.0, 0.0, 0.0), d, lo, hi) == 0.0)
+    assert(ray_hit_aabb(vec3(2.0, 0.0, 0.0), d, lo, hi) < 0.0)
+    assert(ray_hit_aabb(vec3(-2.0, 1.0, 0.0), d, lo, hi) == 1.0)
+    assert(ray_hit_aabb(vec3(-2000001.0, 0.0, 0.0), d, lo, hi) == 2000000.0)
+    let t = ray_hit_local_aabb(vec3(-10.0, 0.0, 0.0), d, 0.0, 0.0, 0.0,
+        PI * 0.5, 2.0, vec3(-1.0, -1.0, -3.0), hi)
+    assert((t - 4.0).abs() < 0.00001)
+}

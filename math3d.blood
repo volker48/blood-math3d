@@ -1,0 +1,291 @@
+namespace math3d
+
+/// 3D float vector (12 bytes, packed; pad to 16 for shader arrays).
+@repr(C) @derive(Copy, Eq)
+pub struct Vec3 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+/// 4D float vector (16 bytes, C/Metal/WGSL compatible).
+@repr(C) @derive(Copy, Eq)
+pub struct Vec4 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub w: f32
+}
+
+/// Column-major 4x4 matrix (64 bytes, matching WebGL2, WebGPU, Metal, and Three.js).
+@repr(C) @derive(Copy, Eq)
+pub struct Mat4 {
+    pub m: [f32; 16]
+}
+
+pub const PI: f32 = 3.141592653589793
+
+pub fn vec3(x: f32, y: f32, z: f32) -> Vec3 { Vec3 { x: x, y: y, z: z } }
+
+pub fn vec3_add(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+pub fn vec3_sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+pub fn vec3_scale(a: Vec3, s: f32) -> Vec3 {
+    Vec3 { x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+pub fn vec3_dot(a: Vec3, b: Vec3) -> f32 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+pub fn vec3_cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.y * b.z - a.z * b.y
+        y: a.z * b.x - a.x * b.z
+        z: a.x * b.y - a.y * b.x
+    }
+}
+
+pub fn vec3_len(a: Vec3) -> f32 {
+    vec3_dot(a, a).sqrt()
+}
+
+pub fn vec3_normalize(a: Vec3) -> Vec3 {
+    let len = vec3_len(a)
+    if len <= 0.000001 {
+        return Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    }
+    vec3_scale(a, 1.0 / len)
+}
+
+/// Non-finite inputs map to the lower bound.
+pub fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if !std.f32.is_finite(x) || x < lo { return lo }
+    if x > hi { return hi }
+    x
+}
+
+pub fn mat4_identity() -> Mat4 {
+    Mat4 {
+        m: [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ]
+    }
+}
+
+/// Multiplies two column-major 4x4 matrices (`a * b`).
+pub fn mat4_mul(a: Mat4, b: Mat4) -> Mat4 {
+    let out: [f32; 16] = [0.0; 16]
+    for col in 0..4 {
+        let b0 = b.m[col * 4]
+        let b1 = b.m[col * 4 + 1]
+        let b2 = b.m[col * 4 + 2]
+        let b3 = b.m[col * 4 + 3]
+        for row in 0..4 {
+            out[col * 4 + row] =
+                a.m[row] * b0
+                + a.m[4 + row] * b1
+                + a.m[8 + row] * b2
+                + a.m[12 + row] * b3
+        }
+    }
+    Mat4 { m: out }
+}
+
+/// Transforms a 3D point `(x, y, z, 1)` by `m` and returns homogeneous `Vec4`.
+pub fn mat4_mul_point4(m: Mat4, p: Vec3) -> Vec4 {
+    Vec4 {
+        x: m.m[0] * p.x + m.m[4] * p.y + m.m[8] * p.z + m.m[12]
+        y: m.m[1] * p.x + m.m[5] * p.y + m.m[9] * p.z + m.m[13]
+        z: m.m[2] * p.x + m.m[6] * p.y + m.m[10] * p.z + m.m[14]
+        w: m.m[3] * p.x + m.m[7] * p.y + m.m[11] * p.z + m.m[15]
+    }
+}
+
+/// Builds a model matrix for translation `(tx, ty, tz)`, Y-axis rotation `yaw`, and uniform scale `s`.
+pub fn mat4_from_ty_s(tx: f32, ty: f32, tz: f32, yaw: f32, s: f32) -> Mat4 {
+    let c = yaw.cos() * s
+    let sn = yaw.sin() * s
+    Mat4 {
+        m: [
+            c, 0.0, -sn, 0.0,
+            0.0, s, 0.0, 0.0,
+            sn, 0.0, c, 0.0,
+            tx, ty, tz, 1.0,
+        ]
+    }
+}
+
+@repr(C) @derive(Copy, Eq)
+pub struct Ray3 {
+    pub origin: Vec3
+    pub dir: Vec3
+}
+
+/// Ray vs axis-aligned bounding box slab intersection.
+/// Returns the first nonnegative ray parameter `t >= 0`, or `-1.0` on miss.
+pub fn ray_hit_aabb(origin: Vec3, dir: Vec3, bmin: Vec3, bmax: Vec3) -> f32 {
+    let tmin: f32 = 0.0
+    let tmax: f32 = std.f32.MAX
+
+    // X slab
+    if dir.x == 0.0 {
+        if origin.x < bmin.x || origin.x > bmax.x { return -1.0 }
+    } else {
+        let inv = 1.0 / dir.x
+        let t1 = (bmin.x - origin.x) * inv
+        let t2 = (bmax.x - origin.x) * inv
+        let lo = if t1 < t2 { t1 } else { t2 }
+        let hi = if t1 > t2 { t1 } else { t2 }
+        if lo > tmin { tmin = lo }
+        if hi < tmax { tmax = hi }
+        if tmin > tmax { return -1.0 }
+    }
+
+    // Y slab
+    if dir.y == 0.0 {
+        if origin.y < bmin.y || origin.y > bmax.y { return -1.0 }
+    } else {
+        let inv = 1.0 / dir.y
+        let t1 = (bmin.y - origin.y) * inv
+        let t2 = (bmax.y - origin.y) * inv
+        let lo = if t1 < t2 { t1 } else { t2 }
+        let hi = if t1 > t2 { t1 } else { t2 }
+        if lo > tmin { tmin = lo }
+        if hi < tmax { tmax = hi }
+        if tmin > tmax { return -1.0 }
+    }
+
+    // Z slab
+    if dir.z == 0.0 {
+        if origin.z < bmin.z || origin.z > bmax.z { return -1.0 }
+    } else {
+        let inv = 1.0 / dir.z
+        let t1 = (bmin.z - origin.z) * inv
+        let t2 = (bmax.z - origin.z) * inv
+        let lo = if t1 < t2 { t1 } else { t2 }
+        let hi = if t1 > t2 { t1 } else { t2 }
+        if lo > tmin { tmin = lo }
+        if hi < tmax { tmax = hi }
+        if tmin > tmax { return -1.0 }
+    }
+
+    tmin
+}
+
+/// Tests a world-space ray against a local-space AABB placed at `(tx, ty, tz, yaw, scale)`.
+/// Returns the original ray parameter `t >= 0` or `-1.0` on miss.
+pub fn ray_hit_local_aabb(
+    origin: Vec3
+    dir: Vec3
+    tx: f32
+    ty: f32
+    tz: f32
+    yaw: f32
+    scale: f32
+    bmin: Vec3
+    bmax: Vec3
+) -> f32 {
+    if scale <= 0.0 { return -1.0 }
+    let inv_s = 1.0 / scale
+    let c = yaw.cos()
+    let sn = yaw.sin()
+    let ox = origin.x - tx
+    let oy = origin.y - ty
+    let oz = origin.z - tz
+    // Inverse Y-rotation (-yaw): x' = c*x - sn*z, z' = sn*x + c*z
+    let lo = vec3((c * ox - sn * oz) * inv_s, oy * inv_s, (sn * ox + c * oz) * inv_s)
+    let ld = vec3((c * dir.x - sn * dir.z) * inv_s, dir.y * inv_s, (sn * dir.x + c * dir.z) * inv_s)
+    ray_hit_aabb(lo, ld, bmin, bmax)
+}
+
+/// Right-handed look-at view matrix (camera looks down -Z, +Y up).
+pub fn mat4_look_at(eye: Vec3, target: Vec3, up: Vec3) -> Mat4 {
+    let z = vec3_normalize(vec3_sub(eye, target))
+    let x = vec3_normalize(vec3_cross(up, z))
+    let y = vec3_cross(z, x)
+    Mat4 {
+        m: [
+            x.x, y.x, z.x, 0.0,
+            x.y, y.y, z.y, 0.0,
+            x.z, y.z, z.z, 0.0,
+            -vec3_dot(x, eye), -vec3_dot(y, eye), -vec3_dot(z, eye), 1.0,
+        ]
+    }
+}
+
+/// Perspective projection matrix with NDC depth in `[0, 1]` (WebGPU & Metal native)
+/// and optional vertical pixel offset `y_shift_px` (matching Three.js `setViewOffset`).
+pub fn mat4_perspective_zo(
+    fov_deg: f32
+    aspect: f32
+    near: f32
+    far: f32
+    y_shift_px: f32
+    height_px: f32
+) -> Mat4 {
+    let y = 1.0 / (fov_deg * PI / 360.0).tan()
+    let shift = if height_px > 0.0 { -2.0 * y_shift_px / height_px } else { 0.0 }
+    Mat4 {
+        m: [
+            y / aspect, 0.0, 0.0, 0.0,
+            0.0, y, 0.0, 0.0,
+            0.0, shift, -far / (far - near), -1.0,
+            0.0, 0.0, -far * near / (far - near), 0.0,
+        ]
+    }
+}
+
+/// Perspective projection matrix with OpenGL/WebGL NDC depth in `[-1, 1]`
+/// and optional vertical pixel offset `y_shift_px` (matching Three.js `setViewOffset`).
+pub fn mat4_perspective_no(
+    fov_deg: f32
+    aspect: f32
+    near: f32
+    far: f32
+    y_shift_px: f32
+    height_px: f32
+) -> Mat4 {
+    let p = mat4_perspective_zo(fov_deg, aspect, near, far, y_shift_px, height_px)
+    p.m[10] = -(far + near) / (far - near)
+    p.m[14] *= 2.0
+    p
+}
+
+/// Orthographic projection matrix with `[0, 1]` depth (for shadow map rendering in WebGPU/Metal).
+pub fn mat4_ortho_zo(left: f32, right: f32, bottom: f32, top: f32, near: f32, far: f32) -> Mat4 {
+    let rl = right - left
+    let tb = top - bottom
+    let fn_ = far - near
+    Mat4 {
+        m: [
+            2.0 / rl, 0.0, 0.0, 0.0,
+            0.0, 2.0 / tb, 0.0, 0.0,
+            0.0, 0.0, -1.0 / fn_, 0.0,
+            -(right + left) / rl, -(top + bottom) / tb, -near / fn_, 1.0,
+        ]
+    }
+}
+
+/// Orthographic projection matrix with `[-1, 1]` depth (for WebGL2 shadow map rendering).
+pub fn mat4_ortho_no(left: f32, right: f32, bottom: f32, top: f32, near: f32, far: f32) -> Mat4 {
+    let rl = right - left
+    let tb = top - bottom
+    let fn_ = far - near
+    Mat4 {
+        m: [
+            2.0 / rl, 0.0, 0.0, 0.0,
+            0.0, 2.0 / tb, 0.0, 0.0,
+            0.0, 0.0, -2.0 / fn_, 0.0,
+            -(right + left) / rl, -(top + bottom) / tb, -(far + near) / fn_, 1.0,
+        ]
+    }
+}
